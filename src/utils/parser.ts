@@ -60,11 +60,31 @@ function pdfImageObjToDataUrl(img: { width: number; height: number; data: Uint8C
 }
 
 // ---------- 文档提取 ----------
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif)$/i
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onload = () => resolve(String(fr.result))
+    fr.onerror = () => reject(new Error('读取图片失败'))
+    fr.readAsDataURL(file)
+  })
+}
+
 export async function extractTextFromFile(
   file: File,
   opts: ExtractOptions = {},
 ): Promise<ExtractResult> {
   const name = file.name.toLowerCase()
+  // 图片文件：直接交给图像识别（视觉模型优先，失败降级本地 OCR）
+  if (IMAGE_EXT_RE.test(name) || file.type.startsWith('image/')) {
+    const dataUrl = await fileToDataUrl(file)
+    return {
+      text: '',
+      images: [{ dataUrl, contentType: file.type || 'image/png' }],
+      warnings: ['已按图片处理：将用视觉模型识别图中题目（含公式）；未配置支持视觉的模型时改用本地 OCR。'],
+    }
+  }
   const buf = await file.arrayBuffer()
   if (name.endsWith('.docx')) {
     return extractDocx(buf)
@@ -79,7 +99,7 @@ export async function extractTextFromFile(
   if (name.endsWith('.txt')) {
     return { text: new TextDecoder('utf-8').decode(buf), images: [] }
   }
-  throw new Error('不支持的文件格式，请上传 .docx / .pdf / .txt')
+  throw new Error('不支持的文件格式，请上传 .docx / .pdf / .txt 或图片（png/jpg/webp/bmp）')
 }
 
 async function extractDocx(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {

@@ -28,26 +28,44 @@ export default function UploadPage() {
   const [draft, setDraft] = useState<Question[]>([])
   const [error, setError] = useState('')
 
-  const handleFile = async (file: File) => {
+  const handleFiles = async (files: File[]) => {
+    if (files.length === 0) return
     setError('')
     setLoading(true)
     setResult(null)
     try {
-      const isPdf = file.name.toLowerCase().endsWith('.pdf')
-      const ex = await extractTextFromFile(file, { pageImages: pageMode && isPdf })
+      const IMG_RE = /\.(png|jpe?g|webp|bmp|gif)$/i
+      const allImages = files.every((f) => IMG_RE.test(f.name) || f.type.startsWith('image/'))
+      // 多张图片合并为一次识别（适合连拍/多页截图）；Word/PDF 一次只处理一个
+      const targets = allImages ? files : [files[0]]
+      const extracted = []
+      for (const f of targets) {
+        const isPdf = f.name.toLowerCase().endsWith('.pdf')
+        const ex = await extractTextFromFile(f, { pageImages: pageMode && isPdf })
+        extracted.push({ isPdf, ex })
+      }
+      const text = extracted.map((x) => x.ex.text).filter(Boolean).join('\n')
+      const images = extracted.flatMap((x) => x.ex.images)
+      const pageImages = extracted.flatMap((x) => x.ex.pageImages ?? [])
       // 整页图像优先级最高：可覆盖公式、图表、扫描内容
-      const useImages = ex.pageImages && ex.pageImages.length > 0 ? ex.pageImages : ex.images
-      const extraWarnings: string[] =
-        pageMode && !isPdf
-          ? ['「整页图像识别」仅对 PDF 生效；Word 文档请先「另存为 PDF」后再上传。']
-          : []
+      const useImages = pageImages.length > 0 ? pageImages : images
+      const extraWarnings: string[] = extracted.flatMap((x) => x.ex.warnings ?? [])
+      if (pageMode && !extracted.some((x) => x.isPdf)) {
+        extraWarnings.push('「整页图像识别」仅对 PDF 生效；Word 文档请先「另存为 PDF」后再上传。')
+      }
+      if (!allImages && files.length > 1) {
+        extraWarnings.push(`一次仅处理一个 Word/PDF 文件，已忽略另外 ${files.length - 1} 个文件。`)
+      }
+      if (useImages.length > 1) {
+        extraWarnings.push(`本次共提交 ${useImages.length} 张图片识别，数量较多时耗时较长。`)
+      }
       const r = await parseQuestionsWithAi({
-        text: ex.text,
+        text,
         images: useImages,
         config: apiConfig,
         subject: subject.trim() || UNCATEGORIZED,
         hasAnswer,
-        extractWarnings: [...(ex.warnings ?? []), ...extraWarnings],
+        extractWarnings: extraWarnings,
       })
       setResult(r)
       setDraft(r.questions)
@@ -76,9 +94,9 @@ export default function UploadPage() {
 
   return (
     <div>
-      <h2 className="page-title">第 1 步：上传题库文档</h2>
+      <h2 className="page-title">第 1 步：上传题库文档 / 图片</h2>
       <p className="page-sub">
-        支持 .docx / .pdf / .txt，自动识别题型、拆分题答、提取图片题目；建议配置 API 以启用 AI 智能解析
+        支持 .docx / .pdf / .txt，也可直接上传题目截图（可多选）；自动识别题型、拆分题答、识别图片与公式
       </p>
 
       <div className="card">
@@ -156,8 +174,8 @@ export default function UploadPage() {
           onDrop={(e) => {
             e.preventDefault()
             setDrag(false)
-            const f = e.dataTransfer.files?.[0]
-            if (f) handleFile(f)
+            const fs = Array.from(e.dataTransfer.files ?? [])
+            if (fs.length) handleFiles(fs)
           }}
         >
           {loading ? (
@@ -169,17 +187,20 @@ export default function UploadPage() {
             <>
               <UploadCloud size={36} color="#4f46e5" />
               <p style={{ marginTop: 10, fontWeight: 600 }}>点击或拖拽文件到此处</p>
-              <p className="muted">支持 .docx / .pdf / .txt（旧版 .doc 请另存为 .docx）</p>
+              <p className="muted">
+                .docx / .pdf / .txt，或直接上传题目截图（png/jpg/webp，可多选）
+              </p>
             </>
           )}
           <input
             ref={fileInputRef}
             type="file"
-            accept=".docx,.doc,.pdf,.txt"
+            accept=".docx,.doc,.pdf,.txt,.png,.jpg,.jpeg,.webp,.bmp,.gif"
+            multiple
             style={{ display: 'none' }}
             onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) handleFile(f)
+              const fs = Array.from(e.target.files ?? [])
+              if (fs.length) handleFiles(fs)
               e.target.value = ''
             }}
           />
