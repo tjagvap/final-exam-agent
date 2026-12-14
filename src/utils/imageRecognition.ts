@@ -25,18 +25,29 @@ export async function recognizeImages(
     return { text: '', source: 'none' }
   }
 
+  let visionErr = ''
   if (config.apiKey && config.baseURL) {
     try {
       const text = await recognizeImagesWithVision(images, config)
       if (text.trim()) return { text, source: 'vision' }
-    } catch {
-      // 视觉失败，降级 OCR
+      visionErr = 'AI 未返回识别内容'
+    } catch (e) {
+      // 视觉失败（含余额不足、Key 无效、模型不支持图片等），记录原因后降级 OCR
+      visionErr = e instanceof Error ? e.message : String(e)
     }
   }
 
   try {
     const text = await ocrImages(images, onProgress)
-    if (text.trim()) return { text, source: 'ocr' }
+    if (text.trim()) {
+      return {
+        text,
+        source: 'ocr',
+        warning: visionErr
+          ? `AI 视觉识别失败（${visionErr}），已改用本地 OCR 识别，准确率有限，请核对题干。`
+          : undefined,
+      }
+    }
   } catch {
     // OCR 也失败
   }
@@ -44,6 +55,9 @@ export async function recognizeImages(
   return {
     text: '',
     source: 'none',
-    warning: `检测到 ${images.length} 张图片但识别失败（AI 视觉与本地 OCR 均不可用），图片中的题目可能丢失，请检查模型是否支持视觉或网络。`,
+    warning:
+      `检测到 ${images.length} 张图片但识别失败` +
+      (visionErr ? `（AI 视觉：${visionErr}）` : '') +
+      '，本地 OCR 也不可用，图片中的题目可能丢失，请检查 API 配置、模型是否支持视觉或网络。',
   }
 }

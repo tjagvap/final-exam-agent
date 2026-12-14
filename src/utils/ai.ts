@@ -75,6 +75,47 @@ function parseAiContent(content: string): AiResult {
   return base
 }
 
+// 把 API 返回的原始错误转换为用户能看懂的中文提示
+export function friendlyApiError(status: number, rawMsg: string): string {
+  const raw = (rawMsg || '').trim()
+  const low = raw.toLowerCase()
+  if (status === 402 || low.includes('insufficient balance') || low.includes('余额')) {
+    return '账户余额不足（API 额度已用完），请前往 API 平台充值，或在「设置」中更换其他厂商的 Key'
+  }
+  if (
+    status === 401 ||
+    low.includes('invalid api key') ||
+    low.includes('authentication') ||
+    low.includes('unauthorized')
+  ) {
+    return 'API Key 无效或已失效，请检查「设置」中的 Key 是否填写正确'
+  }
+  if (status === 403) {
+    return '无权访问该模型，请检查账号权限，或「设置」中的模型名称是否有权限使用'
+  }
+  if (status === 429 || low.includes('rate limit') || low.includes('too many requests')) {
+    return '请求过于频繁或已超出接口限额，请稍后再试'
+  }
+  if (status === 404 || low.includes('model not exist') || low.includes('model_not_found')) {
+    return '接口地址或模型不存在，请检查「设置」中的 Base URL 与 Model 名称'
+  }
+  if (status === 400) {
+    if (low.includes('context') && low.includes('length')) {
+      return '文档内容过长，超出模型的上下文长度限制，请拆分文档后分批上传'
+    }
+    return `请求参数有误：${raw.slice(0, 120)}`
+  }
+  if (status >= 500) {
+    return `API 服务端错误（HTTP ${status}），请稍后重试`
+  }
+  return raw ? `${raw.slice(0, 160)}（HTTP ${status}）` : `API 调用失败（HTTP ${status}）`
+}
+
+// 统一处理 fetch 网络异常（断网、代理不通、跨域被拦截等）
+export function networkError(): Error {
+  return new Error('网络连接失败，无法访问 API 接口，请检查网络或代理设置后重试')
+}
+
 export async function verifyAnswer(
   q: Question,
   config: ApiConfig,
@@ -92,23 +133,28 @@ export async function verifyAnswer(
     ],
     temperature: 0.3,
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify(body),
-  })
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw networkError()
+  }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
+    let msg = ''
     try {
       const err = await res.json()
       msg = err?.error?.message || JSON.stringify(err).slice(0, 200)
     } catch {
       /* ignore */
     }
-    throw new Error(msg)
+    throw new Error(friendlyApiError(res.status, msg))
   }
   const data = await res.json()
   const content: string = data.choices?.[0]?.message?.content ?? ''
@@ -179,23 +225,28 @@ export async function recognizeImagesWithVision(
     messages: [{ role: 'user', content }],
     temperature: 0.1,
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify(body),
-  })
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw networkError()
+  }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
+    let msg = ''
     try {
       const err = await res.json()
       msg = err?.error?.message || JSON.stringify(err).slice(0, 200)
     } catch {
       /* ignore */
     }
-    throw new Error(msg)
+    throw new Error(friendlyApiError(res.status, msg))
   }
   const data = await res.json()
   const contentText: string = data.choices?.[0]?.message?.content ?? ''

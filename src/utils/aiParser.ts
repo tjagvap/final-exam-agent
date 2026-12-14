@@ -3,6 +3,7 @@
 // 未配置 API 或调用失败时，降级为本地正则解析 parseQuestions。
 import { parseQuestions, type ParseResult } from './parser'
 import { recognizeImages } from './imageRecognition'
+import { friendlyApiError, networkError } from './ai'
 import type { ApiConfig, Difficulty, Question, QuestionType } from '../types'
 import { DEFAULT_SCORES, TYPE_OPTIONS, DIFFICULTY_OPTIONS } from '../types'
 import { genId, normalizeText, similarity } from './format'
@@ -78,23 +79,28 @@ async function callAiParse(
     ],
     temperature: 0.2,
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify(body),
-  })
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw networkError()
+  }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
+    let msg = ''
     try {
       const err = await res.json()
       msg = err?.error?.message || JSON.stringify(err).slice(0, 200)
     } catch {
       /* ignore */
     }
-    throw new Error(msg)
+    throw new Error(friendlyApiError(res.status, msg))
   }
   const data = await res.json()
   const content: string = data.choices?.[0]?.message?.content ?? ''
@@ -176,7 +182,9 @@ export async function parseQuestionsWithAi(opts: AiParseOptions): Promise<ParseR
     const rec = await recognizeImages(images, config)
     if (rec.text) {
       fullText = [text, '--- 以下为图片识别内容 ---', rec.text].filter(Boolean).join('\n')
-      if (rec.source === 'ocr') {
+      if (rec.warning) {
+        warnings.push(rec.warning)
+      } else if (rec.source === 'ocr') {
         warnings.push(`检测到 ${images.length} 张图片，已用本地 OCR 识别（准确率有限，请核对题干）`)
       }
     } else if (rec.warning) {
@@ -203,7 +211,8 @@ export async function parseQuestionsWithAi(opts: AiParseOptions): Promise<ParseR
         warnings.push('AI 未返回题目，已降级为本地解析')
       }
     } catch (e) {
-      warnings.push(`AI 解析失败：${e instanceof Error ? e.message : String(e)}，已降级为本地解析`)
+      const msg = e instanceof Error ? e.message : String(e)
+      warnings.push(`AI 解析失败：${msg}。已自动降级为本地解析，题答分离可能不精确，请核对题目。`)
     }
   } else {
     warnings.push('未配置 API，已使用本地解析（题答分离可能不精确，建议在设置中填写 API Key）')
