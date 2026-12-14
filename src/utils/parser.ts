@@ -22,6 +22,12 @@ export interface ExtractedImage {
 export interface ExtractResult {
   text: string
   images: ExtractedImage[]
+  pageImages?: ExtractedImage[] // PDF 整页渲染图（用于公式/图表/扫描页识别）
+  warnings?: string[]
+}
+
+export interface ExtractOptions {
+  pageImages?: boolean // 是否把 PDF 每页渲染成图片（配合视觉模型识别公式/图表）
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -54,7 +60,10 @@ function pdfImageObjToDataUrl(img: { width: number; height: number; data: Uint8C
 }
 
 // ---------- 文档提取 ----------
-export async function extractTextFromFile(file: File): Promise<ExtractResult> {
+export async function extractTextFromFile(
+  file: File,
+  opts: ExtractOptions = {},
+): Promise<ExtractResult> {
   const name = file.name.toLowerCase()
   const buf = await file.arrayBuffer()
   if (name.endsWith('.docx')) {
@@ -65,7 +74,7 @@ export async function extractTextFromFile(file: File): Promise<ExtractResult> {
     throw new Error('暂不支持旧版 .doc 格式，请另存为 .docx 后再上传')
   }
   if (name.endsWith('.pdf')) {
-    return extractPdf(buf)
+    return extractPdf(buf, opts.pageImages)
   }
   if (name.endsWith('.txt')) {
     return { text: new TextDecoder('utf-8').decode(buf), images: [] }
@@ -76,6 +85,9 @@ export async function extractTextFromFile(file: File): Promise<ExtractResult> {
 async function extractDocx(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
   const raw = await mammoth.extractRawText({ arrayBuffer })
   const images: ExtractedImage[] = []
+  const warnings: string[] = []
+  const unsupported = new Set<string>()
+  const SUPPORTED = /^image\/(png|jpe?g|gif|bmp|webp)$/i
   try {
     // 仅用于收集图片，html 结果丢弃
     await mammoth.convertToHtml(
@@ -85,6 +97,11 @@ async function extractDocx(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
           try {
             const bytes: Uint8Array = await image.read()
             const contentType = (image.contentType as string) || 'image/png'
+            // EMF/WMF 多为公式编辑器或矢量图形对象，浏览器与视觉模型都无法读取
+            if (!SUPPORTED.test(contentType)) {
+              unsupported.add(contentType)
+              return { src: '' }
+            }
             images.push({
               dataUrl: `data:${contentType};base64,${bytesToBase64(bytes)}`,
               contentType,
@@ -99,13 +116,23 @@ async function extractDocx(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
   } catch {
     /* 图片提取失败不影响文本 */
   }
-  return { text: raw.value, images }
+  if (unsupported.size > 0) {
+    warnings.push(
+      `检测到 ${unsupported.size} 类矢量/公式对象（${Array.from(unsupported).join('、')}），浏览器无法解析其中的公式。` +
+        '若题目含较多公式，请用 Word「另存为 PDF」后再上传，并勾选「PDF 整页图像识别」。',
+    )
+  }
+  return { text: raw.value, images, warnings }
 }
 
-async function extractPdf(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
+const MAX_PAGE_IMAGES = 40
+
+async function extractPdf(arrayBuffer: ArrayBuffer, renderPages = false): Promise<ExtractResult> {
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
   const pages: string[] = []
   const images: ExtractedImage[] = []
+  const pageImages: ExtractedImage[] = []
+  const warnings: string[] = []
   const OPS = (pdfjsLib as any).OPS
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i)
@@ -147,8 +174,32 @@ async function extractPdf(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
     } catch {
       /* 图片提取失败不影响文本 */
     }
+    // 整页渲染：把整页（含公式、图表、扫描内容）转成图片，供视觉模型识别
+    if (renderPages && pageImages.length < MAX_PAGE_IMAGES) {
+      try {
+        const viewport = page.getViewport({ scale: 2 })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.floor(viewport.width)
+        canvas.height = Math.floor(viewport.height)
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          await page.render({ canvas, canvasContext: ctx, viewport }).promise
+          pageImages.push({
+            dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+            contentType: 'image/jpeg',
+          })
+        }
+      } catch {
+        /* 单页渲染失败忽略 */
+      }
+    }
   }
-  return { text: pages.join('\n'), images }
+  if (renderPages && pdf.numPages > MAX_PAGE_IMAGES) {
+    warnings.push(
+      `PDF 共 ${pdf.numPages} 页，整页图像识别仅处理前 ${MAX_PAGE_IMAGES} 页，其余页可能遗漏，建议拆分后分批上传。`,
+    )
+  }
+  return { text: pages.join('\n'), images, pageImages, warnings }
 }
 
 // ---------- 文本预处理 ----------
@@ -325,8 +376,95 @@ function guessDifficulty(stem: string): Difficulty {
   return 'easy'
 }
 
+// ---------- 脏题过滤 ----------
+// 过滤标题、编号、页码范围、公式残片等无法构成题目的片段
+export function isJunkStem(stem: string): boolean {
+  const s = stem.trim()
+  if (!s) return true
+  if (s.length < 5) return true
+  // 章节标题，如「第2章 计算机系统概述」
+  if (/^第\s*[一二三四五六七八九十百\d]+\s*[章节讲篇部]/.test(s)) return true
+  // 纯编号/页码范围，如「例2.5~例2.7」「2.5-2.7」「习题 3」
+  if (
+    /^[【\[（(]?\s*(?:例|第|习题|题)?\s*\d+(?:\.\d+)?\s*[~～\-—至]\s*(?:例|第|习题|题)?\s*\d+(?:\.\d+)?\s*[】\]）)]?$/.test(
+      s,
+    )
+  )
+    return true
+  // 不含任何中文或英文字母（纯数字、符号或公式残片）
+  if (!/[\u4e00-\u9fa5A-Za-z]/.test(s)) return true
+  // 仅有「解」「答案」等标记
+  if (/^(解|答案|参考答案|解析|分析)[:：。.]?$/.test(s)) return true
+  return false
+}
+
+// ---------- 教材例题格式解析（【例 2.5】题干 … 解 …） ----------
+const EXAMPLE_HEAD_RE = /^\s*[【\[]?\s*例\s*(\d+(?:[\.\-]\d+)+)\s*[】\]]?\s*/
+
+function parseExamples(text: string): ParseResult | null {
+  const lines = text.split('\n')
+  const heads: number[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (EXAMPLE_HEAD_RE.test(lines[i])) heads.push(i)
+  }
+  if (heads.length < 2) return null
+
+  const questions: Question[] = []
+  const warnings: string[] = []
+  const seen: string[] = []
+
+  for (let k = 0; k < heads.length; k++) {
+    const start = heads[k]
+    const end = k + 1 < heads.length ? heads[k + 1] : lines.length
+    const body = lines
+      .slice(start, end)
+      .join('\n')
+      .replace(EXAMPLE_HEAD_RE, '')
+      .trim()
+    if (!body) continue
+
+    // 「解」标记：优先整行开头，其次行内「解：」
+    let stem = body
+    let answer = ''
+    const lineMark = body.match(/(?:^|\n)\s*解\s*[:：]?\s*([\s\S]*)$/)
+    const inlineMark = body.match(/解\s*[:：]\s*([\s\S]*)$/)
+    const mark = lineMark ?? inlineMark
+    if (mark) {
+      answer = mark[1].trim()
+      stem = body.slice(0, mark.index ?? 0).trim()
+    }
+
+    if (isJunkStem(stem)) {
+      warnings.push('跳过一条例题（题干内容过少或仅含编号）')
+      continue
+    }
+    if (seen.some((s) => similarity(s, stem) > 0.85)) {
+      warnings.push('移除一道高度相似的例题')
+      continue
+    }
+    seen.push(stem)
+
+    const type: QuestionType = /求|计算|转换|写出|画出|推导|证明/.test(stem) ? 'calc' : 'short'
+    questions.push({
+      id: genId(),
+      type,
+      stem,
+      answer,
+      difficulty: guessDifficulty(stem),
+      score: DEFAULT_SCORES[type],
+      subject: '',
+    })
+  }
+
+  if (questions.length === 0) return null
+  const byType: Record<string, number> = {}
+  for (const q of questions) byType[q.type] = (byType[q.type] ?? 0) + 1
+  warnings.unshift('已按「教材例题」格式解析：把「解…」之后的内容作为参考答案')
+  return { questions, warnings, stats: { total: questions.length, byType } }
+}
+
 // ---------- 主解析 ----------
-export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
+function parseStandard(text: string, hasAnswer: boolean): ParseResult {
   const clean = preprocess(text)
   const warnings: string[] = []
 
@@ -336,6 +474,7 @@ export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
   const sections = splitBySections(clean)
   const questions: Question[] = []
   const seenStems = new Set<string>()
+  let junkCount = 0
 
   let globalIndex = 0
   for (const sec of sections) {
@@ -353,6 +492,11 @@ export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
 
       if (!stem) {
         warnings.push(`跳过一道空题（题号 ${qNum ?? '未知'}）`)
+        continue
+      }
+      // 过滤标题、编号、公式残片等无效片段
+      if (isJunkStem(stem)) {
+        junkCount++
         continue
       }
 
@@ -407,8 +551,15 @@ export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
   const byType: Record<string, number> = {}
   for (const q of questions) byType[q.type] = (byType[q.type] ?? 0) + 1
 
+  if (junkCount > 0) {
+    warnings.push(`已过滤 ${junkCount} 条无效片段（标题、编号或公式残片）`)
+  }
+
   if (questions.length === 0) {
-    warnings.push('未识别到任何题目，请检查文档格式或手动添加题目')
+    warnings.push(
+      '未识别到任何题目。常见原因：①文档是教材例题/讲义格式（【例x.y】+“解：”），本地解析难以切分；' +
+        '②题目以图片或公式对象存在，文本层为空。建议配置 AI 后使用 PDF「整页图像识别」，或手动添加题目。',
+    )
   }
 
   return {
@@ -416,4 +567,24 @@ export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
     warnings,
     stats: { total: questions.length, byType },
   }
+}
+
+// ---------- 对外入口 ----------
+// 先按标准题库解析；若文档更像教材例题（【例x.y】+解），且标准解析效果不更好，则采用例题解析
+export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
+  const clean = preprocess(text)
+  const standard = parseStandard(clean, hasAnswer)
+  const example = parseExamples(clean)
+  if (
+    example &&
+    example.questions.length >= 2 &&
+    standard.questions.length <= example.questions.length
+  ) {
+    return {
+      questions: example.questions,
+      warnings: [...example.warnings, ...standard.warnings.filter((w) => w.includes('过滤'))],
+      stats: example.stats,
+    }
+  }
+  return standard
 }

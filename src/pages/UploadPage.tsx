@@ -21,6 +21,7 @@ export default function UploadPage() {
 
   const [subject, setSub] = useState(currentSubject === UNCATEGORIZED ? '' : currentSubject)
   const [hasAnswer, setHasAnswer] = useState(true)
+  const [pageMode, setPageMode] = useState(false)
   const [loading, setLoading] = useState(false)
   const [drag, setDrag] = useState(false)
   const [result, setResult] = useState<ParseResult | null>(null)
@@ -32,19 +33,24 @@ export default function UploadPage() {
     setLoading(true)
     setResult(null)
     try {
-      const { text, images } = await extractTextFromFile(file)
+      const isPdf = file.name.toLowerCase().endsWith('.pdf')
+      const ex = await extractTextFromFile(file, { pageImages: pageMode && isPdf })
+      // 整页图像优先级最高：可覆盖公式、图表、扫描内容
+      const useImages = ex.pageImages && ex.pageImages.length > 0 ? ex.pageImages : ex.images
+      const extraWarnings: string[] =
+        pageMode && !isPdf
+          ? ['「整页图像识别」仅对 PDF 生效；Word 文档请先「另存为 PDF」后再上传。']
+          : []
       const r = await parseQuestionsWithAi({
-        text,
-        images,
+        text: ex.text,
+        images: useImages,
         config: apiConfig,
         subject: subject.trim() || UNCATEGORIZED,
         hasAnswer,
+        extractWarnings: [...(ex.warnings ?? []), ...extraWarnings],
       })
       setResult(r)
       setDraft(r.questions)
-      if (images.length > 0 && r.warnings.length === 0) {
-        // 无警告但有图片，给个轻提示
-      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -103,6 +109,22 @@ export default function UploadPage() {
               <option value="no">不含答案（答案留空，可后续 AI 生成）</option>
             </select>
           </div>
+        </div>
+
+        <div style={{ marginTop: 10, display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 }}>
+          <input
+            id="page-mode"
+            type="checkbox"
+            style={{ marginTop: 3 }}
+            checked={pageMode}
+            onChange={(e) => setPageMode(e.target.checked)}
+          />
+          <label htmlFor="page-mode" style={{ cursor: 'pointer' }}>
+            PDF 整页图像识别
+            <span className="muted">
+              （适合含公式、图表或扫描的 PDF：把每页渲染成图片交给视觉模型转写，较慢且消耗额度；含公式的题必须勾选）
+            </span>
+          </label>
         </div>
 
         {!apiReady && (

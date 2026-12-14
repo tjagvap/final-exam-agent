@@ -1,7 +1,7 @@
 // AI 智能解析器：把文档文本 + 图片识别结果发给大模型，
 // 让模型返回结构化题目数组（题干/选项/答案分离），解决「答案写在题目下面混进题干」。
 // 未配置 API 或调用失败时，降级为本地正则解析 parseQuestions。
-import { parseQuestions, type ParseResult } from './parser'
+import { parseQuestions, isJunkStem, type ParseResult } from './parser'
 import { recognizeImages } from './imageRecognition'
 import { friendlyApiError, networkError } from './ai'
 import type { ApiConfig, Difficulty, Question, QuestionType } from '../types'
@@ -25,6 +25,7 @@ export interface AiParseOptions {
   config: ApiConfig
   subject: string
   hasAnswer: boolean
+  extractWarnings?: string[] // 文档提取阶段的告警（如含公式对象）
 }
 
 const PARSE_SYSTEM = `你是一个严谨的题库解析助手。请把用户提供的复习资料文本解析为结构化的题目 JSON 数组。
@@ -128,6 +129,10 @@ function finalizeQuestions(items: AiQuestion[]): { questions: Question[]; warnin
       warnings.push('跳过一道题干为空的题')
       continue
     }
+    if (isJunkStem(stem)) {
+      warnings.push('跳过一条无效片段（标题、编号或公式残片）')
+      continue
+    }
     let options: string[] | undefined
     if (Array.isArray(it.options) && it.options.length >= 2) {
       options = it.options.map((o) => String(o ?? '').trim()).filter(Boolean)
@@ -173,8 +178,8 @@ function buildStats(questions: Question[]) {
 }
 
 export async function parseQuestionsWithAi(opts: AiParseOptions): Promise<ParseResult> {
-  const { text, images, config, subject, hasAnswer } = opts
-  const warnings: string[] = []
+  const { text, images, config, subject, hasAnswer, extractWarnings } = opts
+  const warnings: string[] = [...(extractWarnings ?? [])]
   let fullText = text
 
   // 1. 图片识别（AI 视觉优先，失败降级 OCR）
