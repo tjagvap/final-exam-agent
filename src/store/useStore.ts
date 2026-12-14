@@ -74,7 +74,10 @@ export const useStore = create<StoreState>()(
       addQuestions: (qs, subject) =>
         set((st) => {
           const fallback = ensureSubject(subject || st.currentSubject)
-          const withSubj = qs.map((q) => ({ ...q, subject: ensureSubject(q.subject) || fallback }))
+          const withSubj = qs.map((q) => {
+            const own = (q.subject ?? '').trim()
+            return { ...q, subject: own || fallback }
+          })
           const subjects = st.subjects.slice()
           for (const q of withSubj) {
             if (!subjects.includes(q.subject)) subjects.push(q.subject)
@@ -186,6 +189,9 @@ export const useStore = create<StoreState>()(
             questions: qs,
             subjects: Array.from(subjects),
             currentSubject: ensureSubject(persisted?.currentSubject) || UNCATEGORIZED,
+            // 旧版持久化了 exam/aiResults，显式剔除避免升级后残留旧考试记录
+            exam: null,
+            aiResults: {},
           }
         }
         return persisted

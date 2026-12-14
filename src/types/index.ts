@@ -83,6 +83,8 @@ export interface Question {
 }
 
 export const UNCATEGORIZED = '未分类'
+export const AI_SOURCE_NOTICE =
+  '未检索到完全匹配原题，答案为对应知识点推导参考，非官方标准答案'
 
 export interface ComposeConfig {
   total: number

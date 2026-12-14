@@ -2,7 +2,7 @@
 // 严格遵守规则：模型无法真正联网检索官方渠道，因此 isOfficialMatch 恒为 false，
 // 必须明确标注「未检索到完全匹配原题，答案为对应知识点推导参考，非官方标准答案」
 import type { AiResult, ApiConfig, Question } from '../types'
-import { TYPE_LABELS } from '../types'
+import { TYPE_LABELS, AI_SOURCE_NOTICE } from '../types'
 import type { ExtractedImage } from './parser'
 
 const SYSTEM_PROMPT = `你是一个严谨的期末复习答题助手。请根据题目所涉及的学科知识点，推导出最可能的参考答案与解析要点。
@@ -57,7 +57,7 @@ function parseAiContent(content: string): AiResult {
   const base: AiResult = {
     answer: '',
     isOfficialMatch: false,
-    source: '未检索到完全匹配原题，答案为对应知识点推导参考，非官方标准答案',
+    source: AI_SOURCE_NOTICE,
     reasoning: '',
     fetchedAt: new Date().toISOString(),
   }
@@ -66,7 +66,7 @@ function parseAiContent(content: string): AiResult {
     base.reasoning = String(obj.reasoning ?? '').trim()
     // 强制 isOfficialMatch=false，模型无法真正联网验证
     base.isOfficialMatch = false
-    base.source = '未检索到完全匹配原题，答案为对应知识点推导参考，非官方标准答案'
+    base.source = AI_SOURCE_NOTICE
   } else {
     // 模型未按 JSON 返回，保留原文作为 answer
     base.answer = content.trim()
@@ -130,7 +130,7 @@ export async function verifyAll(
       result[questions[i].id] = {
         answer: '',
         isOfficialMatch: false,
-        source: '',
+        source: AI_SOURCE_NOTICE,
         reasoning: '',
         fetchedAt: new Date().toISOString(),
         error: e instanceof Error ? e.message : String(e),
