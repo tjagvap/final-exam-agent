@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Sparkles, Loader2, RotateCcw, AlertTriangle } from 'lucide-react'
 import { useStore } from '../store/useStore'
-import { verifyAll } from '../utils/ai'
+import { verifyAll, verifyAnswer } from '../utils/ai'
 import { TYPE_LABELS } from '../types'
 import type { Question } from '../types'
 
@@ -44,14 +44,16 @@ function judge(q: Question, aiAnswer?: string) {
 export default function ResultPage() {
   const navigate = useNavigate()
   const exam = useStore((s) => s.exam)
-  const subject = useStore((s) => s.subject)
+  const currentSubject = useStore((s) => s.currentSubject)
   const apiConfig = useStore((s) => s.apiConfig)
   const aiResults = useStore((s) => s.aiResults)
   const setAiResults = useStore((s) => s.setAiResults)
+  const setQuestionAiResult = useStore((s) => s.setQuestionAiResult)
   const clearExam = useStore((s) => s.clearExam)
 
   const [verifying, setVerifying] = useState(false)
   const [progress, setProgress] = useState({ done: 0, total: 0 })
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
 
   const paper = exam?.paper ?? []
   const fullScore = paper.reduce((s, q) => s + (q.score || 0), 0)
@@ -86,11 +88,28 @@ export default function ResultPage() {
     }
     setVerifying(true)
     setProgress({ done: 0, total: paper.length })
-    const map = await verifyAll(paper, apiConfig, subject, (done, total) =>
+    const map = await verifyAll(paper, apiConfig, currentSubject, (done, total) =>
       setProgress({ done, total }),
     )
     setAiResults(map)
     setVerifying(false)
+  }
+
+  const reverifyOne = async (q: Question) => {
+    if (!apiConfig.apiKey) {
+      if (confirm('尚未配置 API Key，是否前往设置页填写？')) navigate('/settings')
+      return
+    }
+    setVerifyingId(q.id)
+    try {
+      const r = await verifyAnswer(q, apiConfig, currentSubject)
+      setQuestionAiResult(q.id, r) // 写回题库（持久化）
+      setAiResults({ ...aiResults, [q.id]: r }) // 刷新当前成绩页显示
+    } catch (e) {
+      alert('核验失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setVerifyingId(null)
+    }
   }
 
   return (
@@ -115,7 +134,7 @@ export default function ResultPage() {
             </div>
             <div>
               <div style={{ fontSize: 16, fontWeight: 700 }}>
-                {subject || '未命名科目'} · 模拟考试成绩单
+                {currentSubject} · 模拟考试成绩单
               </div>
               <p className="muted" style={{ marginTop: 4 }}>
                 客观题正确 {correctCount}/{objTotal} · 用时约 {usedTime} 分钟
@@ -214,6 +233,24 @@ export default function ResultPage() {
                   <span className="muted">点击上方「AI 验证答案」获取</span>
                 )}
               </div>
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={() => reverifyOne(q)}
+                disabled={verifyingId === q.id || verifying}
+                style={{ color: '#4f46e5' }}
+              >
+                {verifyingId === q.id ? (
+                  <>
+                    <Loader2 size={12} className="spin" /> 核验中…
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={12} /> 存疑？AI 重新核验此题
+                  </>
+                )}
+              </button>
             </div>
             {(ai?.reasoning || j.basis) && (
               <div

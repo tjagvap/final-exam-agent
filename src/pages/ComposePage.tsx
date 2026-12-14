@@ -14,8 +14,14 @@ import {
 
 export default function ComposePage() {
   const navigate = useNavigate()
-  const questions = useStore((s) => s.questions)
+  const allQuestions = useStore((s) => s.questions)
+  const currentSubject = useStore((s) => s.currentSubject)
   const startExam = useStore((s) => s.startExam)
+
+  const questions = useMemo(
+    () => allQuestions.filter((q) => q.subject === currentSubject),
+    [allQuestions, currentSubject],
+  )
 
   const byType = useMemo(() => {
     const m = {} as Record<QuestionType, number>
@@ -68,10 +74,13 @@ export default function ComposePage() {
       <div>
         <h2 className="page-title">第 3 步：自定义组卷</h2>
         <div className="empty">
-          题库为空，请先上传题目
-          <div style={{ marginTop: 12 }}>
+          科目「{currentSubject}」暂无题目，请先上传题目或切换到其他科目
+          <div style={{ marginTop: 12, display: 'flex', gap: 8, justifyContent: 'center' }}>
             <Link to="/upload" className="btn btn-primary btn-sm">
               上传题库
+            </Link>
+            <Link to="/bank" className="btn btn-outline btn-sm">
+              切换科目
             </Link>
           </div>
         </div>
@@ -82,7 +91,9 @@ export default function ComposePage() {
   return (
     <div>
       <h2 className="page-title">第 3 步：自定义组卷</h2>
-      <p className="page-sub">题库共 {questions.length} 道，设置参数后随机抽题生成试卷</p>
+      <p className="page-sub">
+        当前科目「{currentSubject}」共 {questions.length} 道，设置参数后随机抽题生成试卷
+      </p>
 
       <div className="card">
         <div className="grid-2">

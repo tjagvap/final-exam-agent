@@ -3,6 +3,7 @@
 // 必须明确标注「未检索到完全匹配原题，答案为对应知识点推导参考，非官方标准答案」
 import type { AiResult, ApiConfig, Question } from '../types'
 import { TYPE_LABELS } from '../types'
+import type { ExtractedImage } from './parser'
 
 const SYSTEM_PROMPT = `你是一个严谨的期末复习答题助手。请根据题目所涉及的学科知识点，推导出最可能的参考答案与解析要点。
 
@@ -138,4 +139,65 @@ export async function verifyAll(
     onProgress?.(i + 1, questions.length)
   }
   return result
+}
+
+// 批量生成答案：默认跳过已有 aiResult 的题目（入库预生成场景）
+export async function generateAnswersBatch(
+  questions: Question[],
+  config: ApiConfig,
+  subject: string,
+  onProgress?: (done: number, total: number) => void,
+  skipExisting = true,
+): Promise<Record<string, AiResult>> {
+  const targets = skipExisting ? questions.filter((q) => !q.aiResult) : questions
+  return verifyAll(targets, config, subject, onProgress)
+}
+
+// ---------- 多模态图片识别 ----------
+// 把图片发给支持视觉的大模型，识别其中的题目文字（仅转写，不解答）
+export async function recognizeImagesWithVision(
+  images: ExtractedImage[],
+  config: ApiConfig,
+): Promise<string> {
+  if (!config.apiKey) throw new Error('未配置 API Key，请先在「设置」中填写')
+  if (!config.baseURL) throw new Error('未配置 API Base URL')
+  if (!images.length) return ''
+
+  const url = `${config.baseURL.replace(/\/+$/, '')}/chat/completions`
+  const content: any[] = [
+    {
+      type: 'text',
+      text:
+        '请识别这些图片中的题目文字（可能是题干、选项或答案）。要求：按图片顺序逐张输出识别到的文字，尽量保持原文排版与题号，不要解答题目，不要添加任何额外说明或markdown格式。',
+    },
+  ]
+  for (const img of images) {
+    content.push({ type: 'image_url', image_url: { url: img.dataUrl } })
+  }
+  const body = {
+    model: config.model || 'gpt-4o-mini',
+    messages: [{ role: 'user', content }],
+    temperature: 0.1,
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${config.apiKey}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`
+    try {
+      const err = await res.json()
+      msg = err?.error?.message || JSON.stringify(err).slice(0, 200)
+    } catch {
+      /* ignore */
+    }
+    throw new Error(msg)
+  }
+  const data = await res.json()
+  const contentText: string = data.choices?.[0]?.message?.content ?? ''
+  return contentText.trim()
 }

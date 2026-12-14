@@ -14,34 +14,103 @@ export interface ParseResult {
   stats: { total: number; byType: Record<string, number> }
 }
 
+// 文档提取结果：纯文本 + 内嵌图片（base64 dataURL）
+export interface ExtractedImage {
+  dataUrl: string
+  contentType?: string
+}
+export interface ExtractResult {
+  text: string
+  images: ExtractedImage[]
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(
+      null,
+      bytes.subarray(i, i + chunk) as unknown as number[],
+    )
+  }
+  return btoa(bin)
+}
+
+// 把 pdfjs 的图像对象（RGBA data）画到 canvas 再导出 dataURL
+function pdfImageObjToDataUrl(img: { width: number; height: number; data: Uint8ClampedArray }): string | null {
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = img.width
+    canvas.height = img.height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    const imageData = ctx.createImageData(img.width, img.height)
+    imageData.data.set(img.data)
+    ctx.putImageData(imageData, 0, 0)
+    return canvas.toDataURL('image/png')
+  } catch {
+    return null
+  }
+}
+
 // ---------- 文档提取 ----------
-export async function extractTextFromFile(file: File): Promise<string> {
+export async function extractTextFromFile(file: File): Promise<ExtractResult> {
   const name = file.name.toLowerCase()
   const buf = await file.arrayBuffer()
   if (name.endsWith('.docx')) {
-    const result = await mammoth.extractRawText({ arrayBuffer: buf })
-    return result.value
+    return extractDocx(buf)
   }
   if (name.endsWith('.doc')) {
     // mammoth 不支持旧版 .doc，尝试按文本读取（多数会乱码，给出提示）
     throw new Error('暂不支持旧版 .doc 格式，请另存为 .docx 后再上传')
   }
   if (name.endsWith('.pdf')) {
-    return extractPdfText(buf)
+    return extractPdf(buf)
   }
   if (name.endsWith('.txt')) {
-    return new TextDecoder('utf-8').decode(buf)
+    return { text: new TextDecoder('utf-8').decode(buf), images: [] }
   }
   throw new Error('不支持的文件格式，请上传 .docx / .pdf / .txt')
 }
 
-async function extractPdfText(arrayBuffer: ArrayBuffer): Promise<string> {
+async function extractDocx(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
+  const raw = await mammoth.extractRawText({ arrayBuffer })
+  const images: ExtractedImage[] = []
+  try {
+    // 仅用于收集图片，html 结果丢弃
+    await mammoth.convertToHtml(
+      { arrayBuffer },
+      {
+        convertImage: mammoth.images.imgElement(async (image: any) => {
+          try {
+            const bytes: Uint8Array = await image.read()
+            const contentType = (image.contentType as string) || 'image/png'
+            images.push({
+              dataUrl: `data:${contentType};base64,${bytesToBase64(bytes)}`,
+              contentType,
+            })
+          } catch {
+            /* 忽略单张图片读取失败 */
+          }
+          return { src: '' }
+        }),
+      },
+    )
+  } catch {
+    /* 图片提取失败不影响文本 */
+  }
+  return { text: raw.value, images }
+}
+
+async function extractPdf(arrayBuffer: ArrayBuffer): Promise<ExtractResult> {
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
   const pages: string[] = []
+  const images: ExtractedImage[] = []
+  const OPS = (pdfjsLib as any).OPS
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i)
+    // 文本：pdfjs 返回 items，按 y 坐标分行
     const content = await page.getTextContent()
-    // 尝试保留换行：pdfjs 返回 items，按 y 坐标分行
     const items = content.items as Array<{ str: string; transform: number[] }>
     const lines = new Map<number, string[]>()
     for (const it of items) {
@@ -51,10 +120,35 @@ async function extractPdfText(arrayBuffer: ArrayBuffer): Promise<string> {
       lines.get(y)!.push(it.str)
     }
     const sortedY = Array.from(lines.keys()).sort((a, b) => b - a)
-    const pageText = sortedY.map((y) => lines.get(y)!.join('')).join('\n')
-    pages.push(pageText)
+    pages.push(sortedY.map((y) => lines.get(y)!.join('')).join('\n'))
+    // 图片：遍历 operator list 找到图像绘制操作
+    try {
+      const opList = await page.getOperatorList()
+      const fnArr = opList.fnArray as number[]
+      const argsArr = opList.argsArray as any[][]
+      const seen = new Set<string>()
+      for (let j = 0; j < fnArr.length; j++) {
+        const fn = fnArr[j]
+        if (fn === OPS?.paintImageXObject || fn === OPS?.paintInlineImageXObject) {
+          const objId = argsArr[j]?.[0]
+          if (!objId || seen.has(objId)) continue
+          seen.add(objId)
+          try {
+            const img = (page as any).objs?.get(objId)
+            if (img && img.data && img.width && img.height) {
+              const dataUrl = pdfImageObjToDataUrl(img)
+              if (dataUrl) images.push({ dataUrl, contentType: 'image/png' })
+            }
+          } catch {
+            /* 忽略单张图片失败 */
+          }
+        }
+      }
+    } catch {
+      /* 图片提取失败不影响文本 */
+    }
   }
-  return pages.join('\n')
+  return { text: pages.join('\n'), images }
 }
 
 // ---------- 文本预处理 ----------
@@ -304,6 +398,7 @@ export function parseQuestions(text: string, hasAnswer: boolean): ParseResult {
         answer,
         difficulty: guessDifficulty(stem),
         score: DEFAULT_SCORES[type],
+        subject: '', // 由调用方（上传页）入库时覆盖为具体科目
       })
       globalIndex++
     }

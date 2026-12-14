@@ -13,16 +13,22 @@ const PRESETS = [
 export default function SettingsPage() {
   const apiConfig = useStore((s) => s.apiConfig)
   const setApiConfig = useStore((s) => s.setApiConfig)
-  const subject = useStore((s) => s.subject)
-  const setSubject = useStore((s) => s.setSubject)
+  const currentSubject = useStore((s) => s.currentSubject)
+  const setCurrentSubject = useStore((s) => s.setCurrentSubject)
+  const addSubject = useStore((s) => s.addSubject)
+  const subjects = useStore((s) => s.subjects)
 
   const [form, setForm] = useState(apiConfig)
-  const [subj, setSubj] = useState(subject)
+  const [subj, setSubj] = useState(currentSubject)
   const [saved, setSaved] = useState(false)
 
   const save = () => {
     setApiConfig(form)
-    setSubject(subj.trim())
+    const s = subj.trim()
+    if (s) {
+      addSubject(s)
+      setCurrentSubject(s)
+    }
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
   }
@@ -49,13 +55,19 @@ export default function SettingsPage() {
         </div>
 
         <div className="field">
-          <label>科目名称（AI 验证时限定学科范围）</label>
+          <label>当前科目（切换题库视图，AI 验证时限定学科范围）</label>
           <input
             className="input"
+            list="settings-subjects"
             value={subj}
             onChange={(e) => setSubj(e.target.value)}
             placeholder="如：计算机组成原理"
           />
+          <datalist id="settings-subjects">
+            {subjects.map((s) => (
+              <option key={s} value={s} />
+            ))}
+          </datalist>
         </div>
 
         <div className="field">

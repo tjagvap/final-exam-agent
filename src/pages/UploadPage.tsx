@@ -1,19 +1,25 @@
 import { useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { UploadCloud, Trash2, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react'
-import { extractTextFromFile, parseQuestions, type ParseResult } from '../utils/parser'
+import { extractTextFromFile } from '../utils/parser'
+import { parseQuestionsWithAi } from '../utils/aiParser'
 import { useStore } from '../store/useStore'
+import { UNCATEGORIZED } from '../types'
 import type { Difficulty, Question, QuestionType } from '../types'
 import { DIFFICULTY_LABELS, DIFFICULTY_OPTIONS, TYPE_LABELS, TYPE_OPTIONS } from '../types'
+import type { ParseResult } from '../utils/parser'
 
 export default function UploadPage() {
   const navigate = useNavigate()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const addQuestions = useStore((s) => s.addQuestions)
-  const setSubject = useStore((s) => s.setSubject)
-  const storeSubject = useStore((s) => s.subject)
+  const addSubject = useStore((s) => s.addSubject)
+  const setCurrentSubject = useStore((s) => s.setCurrentSubject)
+  const subjects = useStore((s) => s.subjects)
+  const currentSubject = useStore((s) => s.currentSubject)
+  const apiConfig = useStore((s) => s.apiConfig)
 
-  const [subject, setSub] = useState(storeSubject)
+  const [subject, setSub] = useState(currentSubject === UNCATEGORIZED ? '' : currentSubject)
   const [hasAnswer, setHasAnswer] = useState(true)
   const [loading, setLoading] = useState(false)
   const [drag, setDrag] = useState(false)
@@ -26,10 +32,19 @@ export default function UploadPage() {
     setLoading(true)
     setResult(null)
     try {
-      const text = await extractTextFromFile(file)
-      const r = parseQuestions(text, hasAnswer)
+      const { text, images } = await extractTextFromFile(file)
+      const r = await parseQuestionsWithAi({
+        text,
+        images,
+        config: apiConfig,
+        subject: subject.trim() || UNCATEGORIZED,
+        hasAnswer,
+      })
       setResult(r)
       setDraft(r.questions)
+      if (images.length > 0 && r.warnings.length === 0) {
+        // 无警告但有图片，给个轻提示
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -43,26 +58,39 @@ export default function UploadPage() {
   const removeDraft = (id: string) => setDraft((prev) => prev.filter((q) => q.id !== id))
 
   const confirmImport = () => {
-    if (subject.trim()) setSubject(subject.trim())
-    addQuestions(draft)
+    const subj = subject.trim() || UNCATEGORIZED
+    addSubject(subj)
+    setCurrentSubject(subj)
+    const withSubj = draft.map((q) => ({ ...q, subject: subj }))
+    addQuestions(withSubj, subj)
     navigate('/bank')
   }
+
+  const apiReady = !!(apiConfig.apiKey && apiConfig.baseURL)
 
   return (
     <div>
       <h2 className="page-title">第 1 步：上传题库文档</h2>
-      <p className="page-sub">支持 .docx / .pdf / .txt，自动识别题型、拆分题答、去重清洗</p>
+      <p className="page-sub">
+        支持 .docx / .pdf / .txt，自动识别题型、拆分题答、提取图片题目；建议配置 API 以启用 AI 智能解析
+      </p>
 
       <div className="card">
         <div className="grid-2">
           <div className="field">
-            <label>科目名称（用于 AI 验证时限定学科范围）</label>
+            <label>科目名称（题库将按科目隔离）</label>
             <input
               className="input"
-              placeholder="如：计算机组成原理"
+              list="subjects-list"
+              placeholder="如：计算机组成原理（可输入新科目或选择已有）"
               value={subject}
               onChange={(e) => setSub(e.target.value)}
             />
+            <datalist id="subjects-list">
+              {subjects.filter((s) => s !== UNCATEGORIZED).map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
           </div>
           <div className="field">
             <label>文档是否包含标准答案？</label>
@@ -71,11 +99,29 @@ export default function UploadPage() {
               value={hasAnswer ? 'yes' : 'no'}
               onChange={(e) => setHasAnswer(e.target.value === 'yes')}
             >
-              <option value="yes">包含答案（自动拆分题答）</option>
-              <option value="no">不含答案（答案留空，交卷时 AI 验证）</option>
+              <option value="yes">包含答案（AI 自动拆分题答）</option>
+              <option value="no">不含答案（答案留空，可后续 AI 生成）</option>
             </select>
           </div>
         </div>
+
+        {!apiReady && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: 10,
+              background: 'var(--warning-light)',
+              borderRadius: 8,
+              fontSize: 13,
+            }}
+          >
+            <AlertTriangle size={14} style={{ verticalAlign: -2, color: 'var(--warning)' }} /> 未配置
+            API，将使用本地正则解析（题答分离可能不精确、图片题目无法识别）。
+            <Link to="/settings" style={{ marginLeft: 6, color: 'var(--primary)' }}>
+              去设置 →
+            </Link>
+          </div>
+        )}
 
         <div
           className={'upload-zone' + (drag ? ' drag' : '')}
@@ -95,7 +141,7 @@ export default function UploadPage() {
           {loading ? (
             <>
               <Loader2 size={36} className="spin" color="#4f46e5" />
-              <p style={{ marginTop: 10 }}>正在解析文档…</p>
+              <p style={{ marginTop: 10 }}>正在解析文档（图片识别 + AI 题答分离）…</p>
             </>
           ) : (
             <>
@@ -145,7 +191,7 @@ export default function UploadPage() {
                 disabled={draft.length === 0}
                 onClick={confirmImport}
               >
-                <CheckCircle2 size={14} /> 确认入库（{draft.length}）
+                <CheckCircle2 size={14} /> 确认入库（{draft.length}）→ 科目「{subject.trim() || UNCATEGORIZED}」
               </button>
             </div>
           </div>
@@ -236,12 +282,12 @@ export default function UploadPage() {
             </div>
           )}
           <div className="field" style={{ marginTop: 10, marginBottom: 0 }}>
-            <label>标准答案（用户提供）</label>
+            <label>标准答案（文档提取，可修改）</label>
             <input
               className="input"
               value={q.answer}
               onChange={(e) => updateDraft(q.id, { answer: e.target.value })}
-              placeholder="如文档无答案可留空，交卷时由 AI 推导验证"
+              placeholder="如文档无答案可留空，入库后可用 AI 生成"
             />
           </div>
         </div>

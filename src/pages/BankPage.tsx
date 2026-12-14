@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Plus, Trash2, Search, Pencil, ChevronDown, ChevronRight } from 'lucide-react'
+import { Plus, Trash2, Search, Pencil, ChevronDown, ChevronRight, Sparkles, Loader2 } from 'lucide-react'
 import { useStore } from '../store/useStore'
+import { verifyAnswer, generateAnswersBatch } from '../utils/ai'
 import type { Difficulty, Question, QuestionType } from '../types'
 import {
   DEFAULT_SCORES,
@@ -12,7 +13,7 @@ import {
 } from '../types'
 import { genId } from '../utils/format'
 
-function emptyQuestion(): Question {
+function emptyQuestion(subject: string): Question {
   return {
     id: genId(),
     type: 'single',
@@ -21,53 +22,132 @@ function emptyQuestion(): Question {
     answer: '',
     difficulty: 'easy',
     score: 2,
+    subject,
   }
 }
 
 export default function BankPage() {
-  const questions = useStore((s) => s.questions)
+  const allQuestions = useStore((s) => s.questions)
+  const subjects = useStore((s) => s.subjects)
+  const currentSubject = useStore((s) => s.currentSubject)
+  const setCurrentSubject = useStore((s) => s.setCurrentSubject)
   const updateQuestion = useStore((s) => s.updateQuestion)
   const deleteQuestion = useStore((s) => s.deleteQuestion)
   const clearBank = useStore((s) => s.clearBank)
   const addQuestions = useStore((s) => s.addQuestions)
+  const setQuestionAiResult = useStore((s) => s.setQuestionAiResult)
+  const apiConfig = useStore((s) => s.apiConfig)
 
   const [kw, setKw] = useState('')
   const [filterType, setFilterType] = useState<string>('all')
   const [expanded, setExpanded] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
-  const [newQ, setNewQ] = useState<Question>(emptyQuestion())
+  const [newQ, setNewQ] = useState<Question>(emptyQuestion(currentSubject))
+  const [genId, setGenId] = useState<string | null>(null)
+  const [batchLoading, setBatchLoading] = useState(false)
+  const [batchProgress, setBatchProgress] = useState('')
+
+  const subjectQuestions = useMemo(
+    () => allQuestions.filter((q) => q.subject === currentSubject),
+    [allQuestions, currentSubject],
+  )
 
   const filtered = useMemo(() => {
-    return questions.filter((q) => {
+    return subjectQuestions.filter((q) => {
       if (filterType !== 'all' && q.type !== filterType) return false
       if (kw && !q.stem.includes(kw) && !q.answer.includes(kw)) return false
       return true
     })
-  }, [questions, kw, filterType])
+  }, [subjectQuestions, kw, filterType])
+
+  const apiReady = !!(apiConfig.apiKey && apiConfig.baseURL)
 
   const saveNew = () => {
     if (!newQ.stem.trim()) return
     const q = {
       ...newQ,
+      subject: currentSubject,
       options:
         newQ.type === 'single' || newQ.type === 'multiple'
           ? newQ.options?.filter((o) => o.trim())
           : undefined,
       score: newQ.score || DEFAULT_SCORES[newQ.type],
     }
-    addQuestions([q])
-    setNewQ(emptyQuestion())
+    addQuestions([q], currentSubject)
+    setNewQ(emptyQuestion(currentSubject))
     setAdding(false)
+  }
+
+  const genOne = async (q: Question) => {
+    if (!apiReady) {
+      alert('请先在「设置」中配置 API 后再使用 AI 生成答案')
+      return
+    }
+    setGenId(q.id)
+    try {
+      const r = await verifyAnswer(q, apiConfig, currentSubject)
+      setQuestionAiResult(q.id, r)
+    } catch (e) {
+      alert('生成失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setGenId(null)
+    }
+  }
+
+  const runBatch = async () => {
+    if (!apiReady) {
+      alert('请先在「设置」中配置 API 后再使用 AI 生成答案')
+      return
+    }
+    const targets = subjectQuestions.filter((q) => !q.aiResult)
+    if (targets.length === 0) {
+      alert('当前科目题目都已生成过 AI 答案')
+      return
+    }
+    if (!confirm(`将对 ${targets.length} 道题批量调用 AI 生成答案，是否继续？`)) return
+    setBatchLoading(true)
+    setBatchProgress(`0/${targets.length}`)
+    try {
+      const map = await generateAnswersBatch(targets, apiConfig, currentSubject, (done, total) =>
+        setBatchProgress(`${done}/${total}`),
+      )
+      for (const [id, r] of Object.entries(map)) {
+        setQuestionAiResult(id, r)
+      }
+    } catch (e) {
+      alert('批量生成出错：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setBatchLoading(false)
+      setBatchProgress('')
+    }
   }
 
   return (
     <div>
       <h2 className="page-title">第 2 步：题库管理</h2>
-      <p className="page-sub">共 {questions.length} 道题，可搜索、编辑、删除或手动添加</p>
+      <p className="page-sub">
+        当前科目「{currentSubject}」共 {subjectQuestions.length} 道题 · 可搜索、编辑、删除、AI 生成答案
+      </p>
 
       <div className="card">
-        <div className="row">
-          <div style={{ flex: 1, position: 'relative', minWidth: 200 }}>
+        <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ minWidth: 160 }}>
+            <label className="muted" style={{ fontSize: 12 }}>
+              切换科目
+            </label>
+            <select
+              className="select"
+              value={currentSubject}
+              onChange={(e) => setCurrentSubject(e.target.value)}
+            >
+              {subjects.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div style={{ flex: 1, position: 'relative', minWidth: 180 }}>
             <Search
               size={16}
               style={{ position: 'absolute', left: 10, top: 11, color: 'var(--gray-500)' }}
@@ -96,15 +176,39 @@ export default function BankPage() {
           <button className="btn btn-outline btn-sm" onClick={() => setAdding((v) => !v)}>
             <Plus size={14} /> 手动添加
           </button>
+          <button
+            className="btn btn-outline btn-sm"
+            onClick={runBatch}
+            disabled={batchLoading}
+            style={{ color: '#4f46e5' }}
+          >
+            {batchLoading ? (
+              <>
+                <Loader2 size={14} className="spin" /> 生成中 {batchProgress}
+              </>
+            ) : (
+              <>
+                <Sparkles size={14} /> 批量 AI 生成答案
+              </>
+            )}
+          </button>
           <Link to="/compose" className="btn btn-primary btn-sm">
             去组卷 →
           </Link>
         </div>
+        {!apiReady && (
+          <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            未配置 API，AI 生成答案功能不可用。
+            <Link to="/settings" style={{ color: 'var(--primary)' }}>
+              去设置 →
+            </Link>
+          </p>
+        )}
       </div>
 
       {adding && (
         <div className="card" style={{ marginTop: 12 }}>
-          <strong>添加新题目</strong>
+          <strong>添加新题目（科目：{currentSubject}）</strong>
           <div className="row" style={{ marginTop: 10 }}>
             <select
               className="select"
@@ -170,7 +274,7 @@ export default function BankPage() {
           <input
             className="input"
             style={{ marginTop: 8 }}
-            placeholder="标准答案"
+            placeholder="标准答案（可留空，入库后用 AI 生成）"
             value={newQ.answer}
             onChange={(e) => setNewQ({ ...newQ, answer: e.target.value })}
           />
@@ -182,7 +286,7 @@ export default function BankPage() {
               className="btn btn-outline btn-sm"
               onClick={() => {
                 setAdding(false)
-                setNewQ(emptyQuestion())
+                setNewQ(emptyQuestion(currentSubject))
               }}
             >
               取消
@@ -193,8 +297,10 @@ export default function BankPage() {
 
       {filtered.length === 0 ? (
         <div className="empty">
-          {questions.length === 0 ? '题库为空，请先上传文档' : '没有匹配的题目'}
-          {questions.length === 0 && (
+          {subjectQuestions.length === 0
+            ? `科目「${currentSubject}」暂无题目，请先上传或切换科目`
+            : '没有匹配的题目'}
+          {subjectQuestions.length === 0 && (
             <div style={{ marginTop: 12 }}>
               <Link to="/upload" className="btn btn-primary btn-sm">
                 上传题库
@@ -219,6 +325,11 @@ export default function BankPage() {
                   {DIFFICULTY_LABELS[q.difficulty]}
                 </span>
                 <span className="muted">{q.score} 分</span>
+                {q.aiResult && (
+                  <span className="badge" style={{ background: '#eef2ff', color: '#4f46e5' }}>
+                    已生成 AI 答案
+                  </span>
+                )}
                 <span style={{ flex: 1 }} />
                 {q.answer && <span className="muted">答案：{q.answer}</span>}
                 <button
@@ -308,6 +419,53 @@ export default function BankPage() {
                       onChange={(e) => updateQuestion(q.id, { answer: e.target.value })}
                     />
                   </div>
+
+                  <div style={{ marginTop: 12 }}>
+                    <button
+                      className="btn btn-outline btn-sm"
+                      onClick={() => genOne(q)}
+                      disabled={genId === q.id}
+                      style={{ color: '#4f46e5' }}
+                    >
+                      {genId === q.id ? (
+                        <>
+                          <Loader2 size={13} className="spin" /> 生成中…
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles size={13} /> {q.aiResult ? 'AI 重新生成答案' : 'AI 生成答案'}
+                        </>
+                      )}
+                    </button>
+
+                    {q.aiResult && (
+                      <div
+                        style={{
+                          marginTop: 10,
+                          padding: 10,
+                          background: '#f5f3ff',
+                          borderRadius: 8,
+                          fontSize: 13,
+                        }}
+                      >
+                        <strong style={{ color: '#4f46e5' }}>AI 推导答案：</strong>
+                        <span>{q.aiResult.answer || '（无）'}</span>
+                        {q.aiResult.reasoning && (
+                          <div className="muted" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                            解析：{q.aiResult.reasoning}
+                          </div>
+                        )}
+                        {q.aiResult.error && (
+                          <div className="wrong" style={{ marginTop: 4 }}>
+                            错误：{q.aiResult.error}
+                          </div>
+                        )}
+                        <div className="muted" style={{ marginTop: 4, fontSize: 11 }}>
+                          {q.aiResult.source}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -315,15 +473,15 @@ export default function BankPage() {
         })
       )}
 
-      {questions.length > 0 && (
+      {subjectQuestions.length > 0 && (
         <div style={{ marginTop: 16, textAlign: 'right' }}>
           <button
             className="btn btn-danger btn-sm"
             onClick={() => {
-              if (confirm('确定清空整个题库？此操作不可恢复。')) clearBank()
+              if (confirm(`确定清空科目「${currentSubject}」的全部题目？此操作不可恢复。`)) clearBank()
             }}
           >
-            清空题库
+            清空当前科目题库
           </button>
         </div>
       )}

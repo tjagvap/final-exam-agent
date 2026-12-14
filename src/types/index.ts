@@ -78,8 +78,11 @@ export interface Question {
   difficulty: Difficulty
   score: number
   tags?: string[] // 知识点
+  subject: string // 所属科目，用于题库隔离
   aiResult?: AiResult
 }
+
+export const UNCATEGORIZED = '未分类'
 
 export interface ComposeConfig {
   total: number
